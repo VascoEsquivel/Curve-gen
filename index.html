@@ -155,8 +155,8 @@ input[type=range]{width:100%}
     <span class="sep"></span>
     <button class="tb" id="bDark">◐</button>
     <button class="tb" id="bPanels" title="Show / hide the settings panels">▤</button>
-    <input type="file" id="fileData" accept=".csv,.txt,.dat,.tsv,.asc" hidden>
-    <input type="file" id="fileProj" accept=".json,.pfg" hidden>
+    <input type="file" id="fileData" accept=".csv,.txt,.dat,.tsv,.asc,.wdf,.json,.pfg" hidden>
+    <input type="file" id="fileProj" accept=".json,.pfg,.csv,.txt,.dat,.tsv,.asc,.wdf" hidden>
   </div>
 
   <div class="body">
@@ -821,22 +821,212 @@ function synth(){
   toast("Generated "+N+" points");
 }
 
-/* ================= import =============================================== */
-function parseData(text){
-  const x=[],y=[];
-  for(const line of text.split(/\r?\n/)){
-    const t=line.trim();
-    if(!t||/^[#;%!]/.test(t)) continue;
-    const parts=t.split(/[\s,;\t]+/).filter(s=>s.length);
-    if(parts.length<2) continue;
-    const a=parseFloat(parts[0]),b=parseFloat(parts[1]);
-    if(!isFinite(a)||!isFinite(b)) continue;
-    x.push(a); y.push(b);
+/* ================= import ===============================================
+   Two separate pickers used to exist: "Import…" read raw data and "Open" read
+   saved projects, and each advertised only its own extensions. Opening a
+   spectrum with the wrong one gave an empty file dialog (its filter matched
+   nothing) and then "Bad project file" from JSON.parse. Both buttons now hand
+   the file to openAnyFile(), which decides what it is by looking at the
+   content, so either one does the right thing.                             */
+
+const DATA_EXT = ".csv,.txt,.dat,.tsv,.asc,.spc,.wdf";
+
+/* Renishaw .wdf reader, reduced from the Raman Studio module to the single
+   spectrum PeakForge fits. A WDF is a chain of 16-byte-headed blocks (4-char
+   ASCII tag, uint32 uid, uint64 size) after a 512-byte WDF1 header:
+     0x3C uint32 points   0x48 uint64 spectra collected   0x54 uint32 y-list
+     0x58 uint32 x-list   0x84 uint32 type (1 single 2 series 3 map)
+     0x9C float32 laser wavenumber
+     DATA  float32[collected x points]   XLST  ... float32[x-list]           */
+function parseWdfBuffer(buf, name){
+  const who = name || "The file";
+  if(!buf || buf.byteLength < 512) throw new Error(who+" is too short to be a WDF file.");
+  const dv = new DataView(buf);
+  const tag = o => String.fromCharCode(dv.getUint8(o),dv.getUint8(o+1),dv.getUint8(o+2),dv.getUint8(o+3));
+  if(tag(0) !== "WDF1") throw new Error(who+" is not a Renishaw WDF file (its header does not start with WDF1).");
+  const u64 = o => dv.getUint32(o,true) + dv.getUint32(o+4,true)*4294967296;
+
+  const blocks = new Map();
+  for(let off=0; off+16<=buf.byteLength;){
+    const size = u64(off+8);
+    if(size < 16 || off+size > buf.byteLength) break;
+    if(!blocks.has(tag(off))) blocks.set(tag(off), off);
+    off += size;
   }
-  return x.length>3?{x,y}:null;
+  const points = dv.getUint32(0x3C,true), count = u64(0x48);
+  const ylen = dv.getUint32(0x54,true), xlen = dv.getUint32(0x58,true);
+  const mtype = dv.getUint32(0x84,true), laserWn = dv.getFloat32(0x9C,true);
+
+  if(ylen > 1) throw new Error(who+" is a spectral image ("+ylen+" rows per spectrum), which PeakForge cannot fit.");
+  if(!points || points !== xlen) throw new Error(who+" has an inconsistent header ("+points+" points but an x list of "+xlen+").");
+  if(!count) throw new Error(who+" holds no collected spectra.");
+  const dataOff = blocks.get("DATA"), xOff = blocks.get("XLST");
+  if(dataOff == null || xOff == null)
+    throw new Error(who+" is missing its "+(dataOff==null?"DATA":"XLST")+" block, so it cannot be read.");
+  if(dataOff + 16 + 4*points*count > buf.byteLength)
+    throw new Error(who+" is truncated: the data block is shorter than "+count+" x "+points+" values.");
+
+  const x = new Array(xlen);
+  for(let i=0;i<xlen;i++) x[i] = dv.getFloat32(xOff+24+4*i, true);
+  const y = new Array(points);                       // first spectrum only
+  for(let i=0;i<points;i++) y[i] = dv.getFloat32(dataOff+16+4*i, true);
+
+  const xUnits = dv.getUint32(xOff+20, true);
+  const bits = [];
+  if(count > 1) bits.push("first of "+count+" spectra ("+(mtype===3?"map":"series")+")");
+  if(laserWn > 1000 && laserWn < 40000) bits.push((1e7/laserWn).toFixed(1)+" nm laser");
+  if(xUnits !== 1) bits.push("x axis is WiRE unit code "+xUnits+", read as cm-1");
+  return {x, y, info: bits.join(" · ")};
 }
-function afterImport(d){
-  d = sortData(d);
+
+/* Text/CSV reader. Throws an Error whose message says what was wrong, so the
+   caller can show the reason instead of a generic failure. */
+function parseSpectrumText(text, name){
+  const who = name || "The file";
+  const raw = text.split(/\r?\n/);
+  /* Work out the delimiter from the data rows, then split the header line the
+     SAME way. Splitting a header on generic whitespace tears a multi-word name
+     like "Raman shift" into two tokens, so the header indices stop matching the
+     data columns and a plain 2-column file appears to name a third. */
+  const CAND = [
+    {d:",",  split:s=>s.split(",")},
+    {d:";",  split:s=>s.split(";")},
+    {d:"\t", split:s=>s.split("\t")},
+    {d:" ",  split:s=>s.split(/\s+/)},
+  ];
+  const strip  = l => /^[#;%!]/.test(l) ? l.replace(/^[#;%!]+\s*/,"") : l;
+  const isData = l => !/^[#;%!]/.test(l);
+  const live   = raw.map(l=>l.trim()).filter(l=>l.length);
+  let best = CAND[3], bestScore = -1;
+  for(const c of CAND){
+    let ok = 0; const counts = {};
+    for(const l of live.slice(0,40)){
+      if(!isData(l)) continue;
+      const p = c.split(strip(l)).map(s=>s.trim()).filter(s=>s.length);
+      if(p.length >= 2 && isFinite(parseFloat(p[0])) && isFinite(parseFloat(p[1]))){
+        ok++; counts[p.length] = (counts[p.length]||0) + 1;
+      }
+    }
+    const score = ok + Math.max(0, ...Object.values(counts), 0);
+    if(score > bestScore){ bestScore = score; best = c; }
+  }
+  const tok = l => best.split(strip(l)).map(s=>s.trim()).filter(s=>s.length);
+
+  const rows = [], headers = [];
+  for(const l of live){
+    const parts = tok(l);
+    if(parts.length < 2) continue;
+    const nums = parts.map(s=>parseFloat(s));
+    if(isData(l) && nums.slice(0,2).every(isFinite)) rows.push(nums);
+    else headers.push(parts);                     // candidate column names
+  }
+  if(!rows.length)
+    throw new Error(who+" has no rows holding two numbers side by side, so there is no spectrum in it. "+
+      raw.length+" lines were read.");
+
+  // modal column count: ignore stray short/long lines
+  const freq = {}; rows.forEach(r=>{freq[r.length]=(freq[r.length]||0)+1;});
+  const ncol = +Object.keys(freq).reduce((a,b)=>freq[b]>freq[a]?b:a);
+  const grid = rows.filter(r=>r.length===ncol && r.every(isFinite));
+  if(grid.length < 4)
+    throw new Error(who+" has only "+grid.length+" usable numeric row(s); at least 4 are needed to fit a spectrum.");
+  if(ncol < 2)
+    throw new Error(who+" has only one numeric column. A spectrum needs a wavenumber column and an intensity column.");
+
+  // a long-format map repeats its position columns down the file
+  if(ncol >= 4){
+    const c0 = grid.map(r=>r[0]), c1 = grid.map(r=>r[1]);
+    const rep = a => a.filter((v,i)=>i&&v===a[i-1]).length / (a.length-1);
+    if(rep(c0) > 0.8 && rep(c1) > 0.8)
+      throw new Error(who+" looks like a long-format map export: its first two columns are repeated "+
+        "position coordinates. PeakForge fits one spectrum at a time — export a single spectrum, or open the .wdf.");
+  }
+
+  // pick the columns. Header names win; otherwise drop a leading index column.
+  // only trust a header line that has exactly one name per data column
+  const head = headers.filter(h=>h.length===ncol).slice(-1)[0] || null;
+  const find = re => head ? head.findIndex(h=>re.test(h)) : -1;
+  let xi = find(/raman|shift|wave|wn|cm\s*-?\s*1/i);
+  let yi = find(/inten|count|signal|abs|ampl/i);
+  const looksIndex = c => { const v = grid.map(r=>r[c]);
+    return v.every(n=>Number.isInteger(n)) && v.every((n,i)=>i===0||n===v[i-1]+1); };
+  if(xi < 0) xi = (ncol > 2 && looksIndex(0)) ? 1 : 0;
+  if(yi < 0 || yi === xi) yi = xi === 0 ? 1 : 0;
+  if(yi === xi) yi = xi + 1;
+  if(xi >= ncol || yi >= ncol)
+    throw new Error(who+" names a column PeakForge could not find among its "+ncol+" columns.");
+
+  const x = grid.map(r=>r[xi]), y = grid.map(r=>r[yi]);
+  const colName = i => head && head[i] ? '"'+head[i]+'"' : "column "+(i+1);
+  const bits = [grid.length+" points"];
+  if(ncol > 2) bits.push("x from "+colName(xi)+", y from "+colName(yi)+" of "+ncol+" columns");
+  return {x, y, info: bits.join(" · ")};
+}
+
+/* Decide what a file is from its bytes, not from which button was pressed. */
+function openAnyFile(file){
+  const name = file.name || "The file";
+  const rd = new FileReader();
+  rd.onerror = () => toast("Could not read "+name);
+  rd.onload = () => {
+    const buf = rd.result;
+    try{
+      const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+      const magic = String.fromCharCode.apply(null, head);
+      if(magic === "WDF1"){
+        const d = parseWdfBuffer(buf, name);
+        afterImport(d, name, d.info);
+        return;
+      }
+      /* Anything else binary would reach the text parser and fail with a
+         confusing "no numeric rows" message, so name it instead. */
+      const probe = new Uint8Array(buf, 0, Math.min(2048, buf.byteLength));
+      let nulls = 0;
+      for(let i=0;i<probe.length;i++) if(probe[i]===0) nulls++;
+      if(probe.length > 16 && nulls/probe.length > 0.1){
+        const kind = (magic.charCodeAt(0)===0x2E || /^\s*[-\d]/.test(magic)) ? "an SPC or other binary" : "a binary";
+        throw new Error(name+" looks like "+kind+" file, not text. PeakForge reads Renishaw .wdf, "+
+          "or text/CSV with a wavenumber column and an intensity column.");
+      }
+      const text = new TextDecoder("utf-8", {fatal:false}).decode(buf);
+      /* A saved project is a JSON OBJECT holding a "peaks" list. Do not judge
+         that by the first character alone: instrument exports often open with
+         an INI-style section header such as "[Measurement conditions]", which
+         is not JSON at all. Only a leading "{" is treated as a project that
+         must parse; anything else that fails to parse falls through to the
+         text reader. */
+      const lead = text.replace(/^﻿/,"").trimStart()[0];
+      if(lead === "{" || lead === "["){
+        let o = null, parseErr = null;
+        try{ o = JSON.parse(text); }catch(err){ parseErr = err; }
+        if(o && Array.isArray(o.peaks)){ loadProjectObject(o); return; }
+        if(o) throw new Error(name+" is JSON but has no \"peaks\" list, so it is not a PeakForge project.");
+        if(lead === "{")
+          throw new Error(name+" starts like a saved project but is not valid JSON: "+parseErr.message);
+        // a "[" that is not JSON: an instrument export, so keep going
+      }
+      const d = parseSpectrumText(text, name);
+      afterImport(d, name, d.info);
+    }catch(err){
+      toast(err.message || String(err));
+      const rep = $("#fitReport");
+      if(rep) rep.textContent = "Could not open "+name+"\n\n"+(err.message||String(err));
+    }
+  };
+  rd.readAsArrayBuffer(file);
+}
+
+function loadProjectObject(o){
+  state = Object.assign({sel:null,data:null,fitInfo:null}, o);
+  state.peaks = (o.peaks||[]).map(p=>mkPeak(p));   // re-issue ids from the global counter
+  state.sel = state.peaks.length ? state.peaks[0].id : null;
+  state.style = Object.assign(defaultStyle(), o.style||{});
+  undoStack=[]; redoStack=[];
+  syncUI(); computeStats(); renderAll(); toast("Project loaded");
+}
+function afterImport(d, name, info){
+  const descending = d.x.length > 1 && d.x[0] > d.x[d.x.length-1];
+  d = sortData(d);                       // WiRE often writes high-to-low
   d.sigma = estimateNoise(d);
   state.data=d; state.view.data=true; $("#dShow").checked=true;
   snapshot();
@@ -844,7 +1034,13 @@ function afterImport(d){
   a.xMin=Math.min.apply(null,d.x); a.xMax=Math.max.apply(null,d.x);
   a.xTick=niceStep(a.xMax-a.xMin,7); a.auto=true;
   syncUI(); computeStats(); renderAll();
-  toast("Imported "+d.x.length+" points");
+  toast("Loaded "+d.x.length+" points"+(name?" from "+name:""));
+  const rep=$("#fitReport");
+  if(rep) rep.textContent =
+    "Loaded "+(name||"data")+"\n"+(info?info+"\n":"")+
+    "range "+fmt(a.xMin,6)+" to "+fmt(a.xMax,6)+" "+(state.axes.xUnit||"")+
+    (descending ? "\n(file was high-to-low; sorted ascending)" : "")+
+    "\n\nNo fit run yet.";
 }
 function sortData(d){
   const idx=d.x.map((v,i)=>i).sort((p,q)=>d.x[p]-d.x[q]);
@@ -1476,9 +1672,7 @@ function boot(){
   $("#bSynth").onclick=$("#bSynth2").onclick=()=>{snapshot();synth();renderAll();};
   $("#bImport").onclick=()=>$("#fileData").click();
   $("#fileData").onchange=e=>{const f=e.target.files[0]; if(!f) return;
-    const rd=new FileReader(); rd.onload=()=>{const d=parseData(rd.result);
-      if(d) afterImport(d); else toast("Could not parse two numeric columns");};
-    rd.readAsText(f); e.target.value=""; };
+    openAnyFile(f); e.target.value=""; };
   $("#bClearData").onclick=()=>{snapshot();state.data=null;state.fitInfo=null;
     $("#fitReport").textContent="No fit run yet.";renderAll();};
   $("#bFind").onclick=autoFind;
@@ -1494,16 +1688,7 @@ function boot(){
   $("#bSave").onclick=saveProject;
   $("#bOpen").onclick=()=>$("#fileProj").click();
   $("#fileProj").onchange=e=>{const f=e.target.files[0]; if(!f) return;
-    const rd=new FileReader(); rd.onload=()=>{
-      try{ const o=JSON.parse(rd.result);
-        state=Object.assign({sel:null,data:null,fitInfo:null},o);
-        state.peaks=(o.peaks||[]).map(p=>mkPeak(p));   // re-issue ids from the global counter
-        state.sel=state.peaks.length?state.peaks[0].id:null;
-        state.style=Object.assign(defaultStyle(),o.style||{});
-        undoStack=[];redoStack=[];
-        syncUI(); computeStats(); renderAll(); toast("Project loaded");
-      }catch(err){ toast("Bad project file"); }
-    }; rd.readAsText(f); e.target.value=""; };
+    openAnyFile(f); e.target.value=""; };   // same router: data or project
   $("#selPreset").onchange=e=>{ if(!e.target.value) return;
     loadPreset(e.target.value); syncUI(); renderAll(); e.target.value="";
     toast("Preset loaded"); };
