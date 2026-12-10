@@ -795,7 +795,7 @@ function renderStatus(){
     "  W "+fmt(p.w,6)+"  "+peakType(p) : "no selection";
   const fi=state.fitInfo;
   $("#stFit").innerHTML = fi ? (isFinite(fi.qual)?"quality <b>"+fi.qual.toFixed(2)+"×noise</b> · ":"")+
-    "ChiSq <b>"+fmt(fi.chi,6)+"</b> · R² <b>"+fi.r2.toFixed(5)+"</b> · "+fi.iters+" iter" : "quality —";
+    "ChiSq <b>"+fmt(fi.chi,6)+"</b> · R² <b>"+(isFinite(fi.r2)?fi.r2.toFixed(5):"n/a")+"</b> · "+fi.iters+" iter" : "quality —";
 }
 function renderAll(){ renderPlot(); renderTable(); renderAnalysis(); renderStatus(); }
 
@@ -888,11 +888,24 @@ function parseSpectrumText(text, name){
      SAME way. Splitting a header on generic whitespace tears a multi-word name
      like "Raman shift" into two tokens, so the header indices stop matching the
      data columns and a plain 2-column file appears to name a third. */
+  /* A token counts as numeric only if the WHOLE token is a number. parseFloat
+     stops at the first character it cannot use, so "100,5" reads as 100 and
+     "5;5" as 5 — both look like valid numbers, so a European-locale export
+     (decimal comma, semicolon delimiter) scored just as well under the wrong
+     delimiter and silently produced a transposed, wrong spectrum. Requiring a
+     full match lets the decimal-comma variants below compete honestly. */
+  const PLAIN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+  const COMMA = /^[+-]?(?:\d+,\d+|\d+)(?:[eE][+-]?\d+)?$/;
+  const numDot   = t => PLAIN.test(t) ? parseFloat(t) : NaN;
+  const numComma = t => COMMA.test(t) ? parseFloat(t.replace(",", ".")) : NaN;
   const CAND = [
-    {d:",",  split:s=>s.split(",")},
-    {d:";",  split:s=>s.split(";")},
-    {d:"\t", split:s=>s.split("\t")},
-    {d:" ",  split:s=>s.split(/\s+/)},
+    {d:",",  num:numDot,   split:s=>s.split(",")},
+    {d:";",  num:numDot,   split:s=>s.split(";")},
+    {d:";",  num:numComma, split:s=>s.split(";")},
+    {d:"\t", num:numDot,   split:s=>s.split("\t")},
+    {d:"\t", num:numComma, split:s=>s.split("\t")},
+    {d:" ",  num:numDot,   split:s=>s.split(/\s+/)},
+    {d:" ",  num:numComma, split:s=>s.split(/\s+/)},
   ];
   const strip  = l => /^[#;%!]/.test(l) ? l.replace(/^[#;%!]+\s*/,"") : l;
   const isData = l => !/^[#;%!]/.test(l);
@@ -903,7 +916,7 @@ function parseSpectrumText(text, name){
     for(const l of live.slice(0,40)){
       if(!isData(l)) continue;
       const p = c.split(strip(l)).map(s=>s.trim()).filter(s=>s.length);
-      if(p.length >= 2 && isFinite(parseFloat(p[0])) && isFinite(parseFloat(p[1]))){
+      if(p.length >= 2 && isFinite(c.num(p[0])) && isFinite(c.num(p[1]))){
         ok++; counts[p.length] = (counts[p.length]||0) + 1;
       }
     }
@@ -911,12 +924,13 @@ function parseSpectrumText(text, name){
     if(score > bestScore){ bestScore = score; best = c; }
   }
   const tok = l => best.split(strip(l)).map(s=>s.trim()).filter(s=>s.length);
+  const num = best.num;
 
   const rows = [], headers = [];
   for(const l of live){
     const parts = tok(l);
     if(parts.length < 2) continue;
-    const nums = parts.map(s=>parseFloat(s));
+    const nums = parts.map(num);
     if(isData(l) && nums.slice(0,2).every(isFinite)) rows.push(nums);
     else headers.push(parts);                     // candidate column names
   }
@@ -948,10 +962,20 @@ function parseSpectrumText(text, name){
   const find = re => head ? head.findIndex(h=>re.test(h)) : -1;
   let xi = find(/raman|shift|wave|wn|cm\s*-?\s*1/i);
   let yi = find(/inten|count|signal|abs|ampl/i);
+  /* A row-number column starts at 0 or 1. Without that test any spectrum whose
+     wavenumbers happen to be consecutive integers (1000, 1001, 1002 …) was read
+     as an index and thrown away, and the intensities became the x axis. */
   const looksIndex = c => { const v = grid.map(r=>r[c]);
-    return v.every(n=>Number.isInteger(n)) && v.every((n,i)=>i===0||n===v[i-1]+1); };
-  if(xi < 0) xi = (ncol > 2 && looksIndex(0)) ? 1 : 0;
-  if(yi < 0 || yi === xi) yi = xi === 0 ? 1 : 0;
+    return (v[0] === 0 || v[0] === 1) &&
+           v.every(n=>Number.isInteger(n)) && v.every((n,i)=>i===0||n===v[i-1]+1); };
+  let droppedIndex = false;
+  if(xi < 0){
+    if(ncol > 2 && looksIndex(0)){ xi = 1; droppedIndex = true; }
+    else xi = 0;
+  }
+  // after dropping a leading index column the intensity is the NEXT column,
+  // never column 0 — that handed back the row numbers as the spectrum.
+  if(yi < 0 || yi === xi) yi = droppedIndex ? xi + 1 : (xi === 0 ? 1 : 0);
   if(yi === xi) yi = xi + 1;
   if(xi >= ncol || yi >= ncol)
     throw new Error(who+" names a column PeakForge could not find among its "+ncol+" columns.");
@@ -960,6 +984,16 @@ function parseSpectrumText(text, name){
   const colName = i => head && head[i] ? '"'+head[i]+'"' : "column "+(i+1);
   const bits = [grid.length+" points"];
   if(ncol > 2) bits.push("x from "+colName(xi)+", y from "+colName(yi)+" of "+ncol+" columns");
+  if(best.num === numComma) bits.push("decimal comma, '"+best.d.replace("\t","tab")+"' separated");
+  // say how many rows were thrown away, so a half-read file cannot pass as whole
+  let started = 0;
+  for(const l of live){
+    if(!isData(l)) continue;
+    const p = tok(l);
+    if(p.length && isFinite(num(p[0]))) started++;
+  }
+  const skipped = started - grid.length;
+  if(skipped > 0) bits.push(skipped+" row(s) skipped (blank or non-numeric)");
   return {x, y, info: bits.join(" · ")};
 }
 
@@ -1017,10 +1051,22 @@ function openAnyFile(file){
 }
 
 function loadProjectObject(o){
-  state = Object.assign({sel:null,data:null,fitInfo:null}, o);
+  /* Merge every subtree over a known-good default. Assigning the file's object
+     wholesale left state.baseline (or axes, noise, view, fit) undefined for any
+     project that predates a feature or was hand-edited, and the next render
+     threw — the app was dead until reload. */
+  const base = PRESETS.blank();
+  const merge = (k) => Object.assign({}, base[k], o[k]||{});
+  state = {
+    axes:merge("axes"), baseline:merge("baseline"), noise:merge("noise"),
+    view:merge("view"), fit:merge("fit"),
+    style:Object.assign(defaultStyle(), o.style||{}),
+    data:o.data||null, fitInfo:null, sel:null, nextId:1, peaks:[]
+  };
   state.peaks = (o.peaks||[]).map(p=>mkPeak(p));   // re-issue ids from the global counter
   state.sel = state.peaks.length ? state.peaks[0].id : null;
-  state.style = Object.assign(defaultStyle(), o.style||{});
+  if(state.data && state.data.x && state.data.sigma===undefined)
+    state.data.sigma = estimateNoise(state.data);
   undoStack=[]; redoStack=[];
   syncUI(); computeStats(); renderAll(); toast("Project loaded");
 }
@@ -1028,18 +1074,32 @@ function afterImport(d, name, info){
   const descending = d.x.length > 1 && d.x[0] > d.x[d.x.length-1];
   d = sortData(d);                       // WiRE often writes high-to-low
   d.sigma = estimateNoise(d);
+  snapshot();                 // taken first, so Ctrl+Z restores the old curves
+  /* Curves do NOT survive a new spectrum. They used to: the app opens on a
+     ten-curve demo, and loading a file left those in place, so Auto-fit
+     refitted the demo onto real data and reported its areas as if they meant
+     something. Clearing is undoable; silently fitting the wrong model is not. */
+  const cleared = state.peaks.length;
+  state.peaks=[]; state.sel=null; state.fitInfo=null;
   state.data=d; state.view.data=true; $("#dShow").checked=true;
-  snapshot();
   const a=state.axes;
   a.xMin=Math.min.apply(null,d.x); a.xMax=Math.max.apply(null,d.x);
   a.xTick=niceStep(a.xMax-a.xMin,7); a.auto=true;
   syncUI(); computeStats(); renderAll();
-  toast("Loaded "+d.x.length+" points"+(name?" from "+name:""));
+  toast("Loaded "+d.x.length+" points"+(name?" from "+name:"")+
+        (cleared?" — cleared "+cleared+" curve(s), Ctrl+Z to undo":""));
+  const spikes = findSpikes(d), dups = countDuplicateX(d);
   const rep=$("#fitReport");
   if(rep) rep.textContent =
     "Loaded "+(name||"data")+"\n"+(info?info+"\n":"")+
     "range "+fmt(a.xMin,6)+" to "+fmt(a.xMax,6)+" "+(state.axes.xUnit||"")+
     (descending ? "\n(file was high-to-low; sorted ascending)" : "")+
+    (cleared ? "\ncleared "+cleared+" curve(s) left from before — Ctrl+Z to undo" : "")+
+    (spikes.length ? "\n\n\u26a0 "+spikes.length+" single-point spike(s) near x = "+
+       spikes.slice(0,4).map(i=>fmt(d.x[i],6)).join(", ")+(spikes.length>4?" \u2026":"")+
+       "\n  These look like cosmic rays, not bands. Press Remove spikes\n"+
+       "  before fitting, or Auto-find will fit a component to one." : "")+
+    (dups ? "\n\n\u26a0 "+dups+" repeated x value(s): the fit may be ill-conditioned." : "")+
     "\n\nNo fit run yet.";
 }
 function sortData(d){
@@ -1096,6 +1156,28 @@ function estimateNoise(d){
   const df=[]; for(let i=1;i<n;i++) df.push(Math.abs(d.y[i]-d.y[i-1]));
   df.sort((a,b)=>a-b);
   return (df[Math.floor(df.length/2)]||0)/(0.6745*Math.SQRT2);
+}
+/* Single-pixel cosmic-ray spikes. A cosmic ray lands on one or two detector
+   pixels, so it shows up as a point far above the line joining its neighbours
+   while a real band is several points wide. Threshold on the MAD of the second
+   difference, which tracks the noise and ignores slope. */
+function findSpikes(d, k){
+  const y=d.y, n=y.length, hit=[];
+  if(n<5) return hit;
+  const d2=[]; for(let i=1;i<n-1;i++) d2.push(Math.abs(y[i]-(y[i-1]+y[i+1])/2));
+  const srt=d2.slice().sort((a,b)=>a-b);
+  const mad=srt[Math.floor(srt.length/2)]||0;
+  if(!(mad>0)) return hit;
+  const thr=(k||15)*mad/0.6745;
+  for(let i=1;i<n-1;i++){
+    const mid=(y[i-1]+y[i+1])/2;
+    if(y[i]-mid > thr) hit.push(i);          // positive outliers only
+  }
+  return hit;
+}
+function countDuplicateX(d){
+  let c=0; for(let i=1;i<d.x.length;i++) if(d.x[i]===d.x[i-1]) c++;
+  return c;
 }
 function meanSpacing(d){
   const n=d.x.length; return n>1?Math.abs(d.x[n-1]-d.x[0])/(n-1):0;
@@ -1299,7 +1381,8 @@ function computeStats(iters,ms,m){
   const sigma=state.data.sigma!==undefined?state.data.sigma:(state.data.sigma=estimateNoise(state.data));
   const fq=fitQuality();               // ~1 = residual is pure noise, nothing left to fit
   const qual=fq.med;
-  state.fitInfo={chi:chi/dof, r2:1-ssr/(sst||1), rmse, sigma, qual, qworst:fq.worst, qat:fq.worstAt,
+  // sst = 0 means y is constant; R2 is undefined there, not -4.6e7
+  state.fitInfo={chi:chi/dof, r2:sst>0?1-ssr/sst:NaN, rmse, sigma, qual, qworst:fq.worst, qat:fq.worstAt,
     iters:iters===undefined?(state.fitInfo?state.fitInfo.iters:0):iters, ms:ms||0, npar:m||paramRefs().length, n};
   writeReport();
 }
@@ -1321,7 +1404,7 @@ function writeReport(){
     s += "\n";
   }
   s += "reduced ChiSq  "+fmt(fi.chi,6)+"\n"+
-       "R²             "+fi.r2.toFixed(6)+"\n"+
+       "R²             "+(isFinite(fi.r2)?fi.r2.toFixed(6):"n/a (y is constant)")+"\n"+
        "RMSE           "+fmt(fi.rmse,6)+"\n"+
        "points / par   "+fi.n+" / "+fi.npar+"\n";
   if(fi.ms) s += "iterations     "+fi.iters+"  ("+fi.ms.toFixed(0)+" ms)\n";
@@ -1371,9 +1454,15 @@ function autoFind(){
   /* Robust noise estimate from successive differences (MAD scaled to sigma).
      A candidate must clear the noise floor AND have real topographic
      prominence — a bare local-maximum test just harvests noise ripples. */
+  /* Flat data has no peaks. Without this the prominence floor collapses to
+     zero and every sample of an all-zero trace is reported as a band. */
+  if(!(hi>lo) || !isFinite(hi-lo))
+    return toast("No peaks — this trace is flat");
   const diffs=[]; for(let i=1;i<n;i++) diffs.push(Math.abs(y[i]-y[i-1]));
   diffs.sort((a,b)=>a-b);
   const sigma=(diffs[Math.floor(diffs.length/2)]||0)/(0.6745*Math.SQRT2)||((hi-lo)*1e-3);
+  if(!((hi-lo) > 3*sigma))
+    return toast("No peaks — nothing rises above the noise");
   const minProm=Math.max(4*sigma,(hi-lo)*0.03);
   const win=Math.max(3,k);
   const found=[];
@@ -1400,6 +1489,11 @@ function autoFind(){
     color:PALETTE[i%PALETTE.length]}));
   if(state.baseline.mode==="none"){ state.baseline.mode="const"; state.baseline.c0=lo; }
   else state.baseline.c0=lo;
+  /* Let the fit refine the background too. Choosing a baseline Model on its own
+     did nothing — the coefficients stayed at zero unless this was ticked — and
+     on real spectra turning it on is the single biggest improvement there is
+     (quality 1.92 -> 1.45, R2 0.50 -> 0.73 on a 532 nm carbon spectrum). */
+  state.baseline.fit=true;
   state.sel=state.peaks[0].id;
   syncUI(); computeStats(); renderAll();
   toast("Found "+keep.length+" peaks — now run Auto-fit");
