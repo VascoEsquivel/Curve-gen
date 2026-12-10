@@ -131,6 +131,10 @@ input[type=range]{width:100%}
     <button class="tb" id="bImport">Import…</button>
     <button class="tb" id="bClearData">Clear data</button>
     <span class="sep"></span>
+    <button class="tb" id="bZoomIn" title="Zoom in — or scroll the plot">Zoom +</button>
+    <button class="tb" id="bZoomOut" title="Zoom out — or scroll the plot">Zoom −</button>
+    <button class="tb" id="bZoomFit" title="Show the whole spectrum again">Fit</button>
+    <span class="sep"></span>
     <button class="tb" id="bFind">Auto-find peaks</button>
     <button class="tb pri" id="bFit">⚙ Auto-fit</button>
     <span class="sep"></span>
@@ -180,7 +184,7 @@ input[type=range]{width:100%}
         <span id="stSel">no selection</span>
         <span id="stFit">ChiSq —</span>
         <span class="sp" style="flex:1"></span>
-        <span class="hint">dbl-click plot = add peak · drag ■ handles = tune · ← → nudge</span>
+        <span class="hint">scroll = zoom · shift+drag = zoom to range · shift+scroll = pan · dbl-click = add peak</span>
       </div>
     </div>
 
@@ -287,6 +291,10 @@ input[type=range]{width:100%}
       </div></details>
 
       <details><summary>Shortcuts</summary><div class="pane hint">
+        <div><span class="kbd">scroll</span> zoom in / out at the cursor</div>
+        <div><span class="kbd">shift+drag</span> zoom to a range</div>
+        <div><span class="kbd">shift+scroll</span> pan left / right</div>
+        <div><span class="kbd">Fit</span> button shows the whole spectrum</div>
         <div><span class="kbd">dbl-click</span> add peak at cursor</div>
         <div><span class="kbd">drag ■</span> apex = centre + height</div>
         <div><span class="kbd">drag ▪</span> flank = FWHM</div>
@@ -332,7 +340,7 @@ function defaultStyle(){return{
   labels:true,labPos:false,comps:true,dash:true,fillComps:false,sum:true,grid:false,legend:false,
   ticksIn:false,transparent:false,title:"",font:12,lw:1.4,sumCol:"#d40000",dataCol:"#8b1a1a"};}
 
-let state, undoStack=[], redoStack=[], preFit=null, drag=null;
+let state, undoStack=[], redoStack=[], preFit=null, drag=null, zoomRect=null;
 
 function ramanPreset(){
   const P=(n,x0,w,h,g)=>({name:n,x0,w,h,g});
@@ -405,6 +413,7 @@ function loadPreset(key){
       color:PALETTE[i%PALETTE.length], label:(raw.labels&&raw.labels[i])||"" })))
   };
   state.sel = state.peaks.length?state.peaks[0].id:null;
+  state.fitRef=null;                       // no data yet: the axes are the window
   undoStack=[];redoStack=[];preFit=null;
 }
 /* Ids come from a module-level counter, never from `state`. loadPreset() builds
@@ -444,9 +453,19 @@ function gaussRand(rng){let u=0,v=0;while(!u)u=rng();while(!v)v=rng();
 function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");
   clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove("show"),1900);}
 
+/* The baseline polynomial and the peak-width bounds are defined over a FIXED
+   window, not over whatever is currently on screen. They used to read
+   state.axes, which is the view: zooming in rescaled u, so c1/c2 silently
+   meant something different and the fitted background changed shape. fitRef is
+   pinned to the data when a spectrum is loaded; with no spectrum, or for a
+   project saved before this existed, it falls back to the axes as before. */
+function baseRef(){
+  const r=state.fitRef;
+  return (r && isFinite(r.xMin) && isFinite(r.xMax) && r.xMax!==r.xMin) ? r : state.axes;
+}
 function baseAt(x){
   const b=state.baseline; if(b.mode==="none") return 0;
-  const {xMin,xMax}=state.axes, u=(x-xMin)/((xMax-xMin)||1);
+  const {xMin,xMax}=baseRef(), u=(x-xMin)/((xMax-xMin)||1);
   if(b.mode==="const") return b.c0;
   if(b.mode==="linear") return b.c0+b.c1*u;
   return b.c0+b.c1*u+b.c2*u*u;
@@ -497,7 +516,17 @@ function yRange(xs){
   const scan=v=>{ if(isFinite(v)){ if(v<lo)lo=v; if(v>hi)hi=v; } };
   for(const x of xs) scan(modelAt(x));
   for(const x of xs) for(const p of state.peaks) if(p.show) scan(baseAt(x)+peakY(p,x));
-  if(state.data&&state.view.data) for(let i=0;i<state.data.y.length;i++) scan(state.data.y[i]);
+  /* Only what is on screen. Scanning the whole spectrum meant zooming into a
+     small band left it squashed at the bottom, because the tallest peak in the
+     file still set the ceiling. */
+  if(state.data&&state.view.data){
+    const vLo=Math.min(a.xMin,a.xMax), vHi=Math.max(a.xMin,a.xMax);
+    const dx=state.data.x;
+    for(let i=0;i<state.data.y.length;i++){
+      if(dx[i]<vLo||dx[i]>vHi) continue;
+      scan(state.data.y[i]);
+    }
+  }
   if(!isFinite(lo)){lo=0;hi=1;}
   const span=(hi-lo)||1;
   hi+=span*0.10; lo-= span*0.06;
@@ -509,6 +538,44 @@ function yRange(xs){
   return [lo,hi];
 }
 
+/* ================= zoom =================================================
+   Zoom moves state.axes.xMin/xMax only. baseRef() keeps the baseline and the
+   width bounds pinned to the data, so none of this touches the fit. */
+function dataXRange(){
+  const d=state.data;
+  if(!d||!d.x||d.x.length<2) return null;
+  return [Math.min(d.x[0],d.x[d.x.length-1]), Math.max(d.x[0],d.x[d.x.length-1])];
+}
+function setXView(lo,hi){
+  const a=state.axes;
+  if(!isFinite(lo)||!isFinite(hi)) return;
+  if(hi<lo){ const t=lo; lo=hi; hi=t; }
+  const d=dataXRange();
+  if(d){                                   // never wander off the spectrum
+    const pad=(d[1]-d[0])*0.02, lim0=d[0]-pad, lim1=d[1]+pad;
+    const span=Math.min(hi-lo, lim1-lim0);
+    if(lo<lim0){ lo=lim0; hi=lo+span; }
+    if(hi>lim1){ hi=lim1; lo=hi-span; }
+  }
+  const dx=state.data?meanSpacing(state.data):0;
+  const floor=dx>0?dx*4:(d?(d[1]-d[0])*1e-4:1e-9);
+  if(hi-lo<floor){ const c=(hi+lo)/2; lo=c-floor/2; hi=c+floor/2; }
+  a.xMin=lo; a.xMax=hi; a.xTick=niceStep(hi-lo,7);
+  syncUI(); renderAll();
+}
+function zoomX(factor, centre){
+  const a=state.axes;
+  const c=(centre===undefined||!isFinite(centre))?(a.xMin+a.xMax)/2:centre;
+  setXView(c-(c-a.xMin)*factor, c+(a.xMax-c)*factor);
+}
+function resetView(){
+  snapshot();
+  const a=state.axes, d=dataXRange();
+  if(d){ a.xMin=d[0]; a.xMax=d[1]; a.xTick=niceStep(d[1]-d[0],7); }
+  a.auto=true; a.yTickManual=false;
+  syncUI(); renderAll();
+  toast(d?"Showing the whole spectrum":"View reset");
+}
 function renderPlot(){
   const svg=$("#plot"), host=svg.parentElement;
   // Never exceed the container: an oversized SVG is silently clipped by overflow:hidden.
@@ -555,6 +622,10 @@ function renderPlot(){
   cp.appendChild(E("rect",{x:M.l,y:pY0,width:pW,height:pH})); defs.appendChild(cp); g.appendChild(defs);
 
   // ---- ticks
+  /* A zero or negative step makes the tick loops below count the wrong way and
+     never terminate, freezing the tab and losing the session. */
+  if(!(a.xTick>0)||!isFinite(a.xTick)) a.xTick=niceStep(Math.abs(a.xMax-a.xMin)||1,7);
+  if(!(a.yTick>0)||!isFinite(a.yTick)) a.yTick=niceStep(Math.abs(yHi-yLo)||1,7);
   const tl=6, tin=st.ticksIn?-1:1;
   const xTicks=[],yTicks=[];
   const xs0=Math.ceil(a.xMin/a.xTick)*a.xTick;
@@ -1061,7 +1132,8 @@ function loadProjectObject(o){
     axes:merge("axes"), baseline:merge("baseline"), noise:merge("noise"),
     view:merge("view"), fit:merge("fit"),
     style:Object.assign(defaultStyle(), o.style||{}),
-    data:o.data||null, fitInfo:null, sel:null, nextId:1, peaks:[]
+    data:o.data||null, fitInfo:null, sel:null, nextId:1, peaks:[],
+    fitRef:o.fitRef||null
   };
   state.peaks = (o.peaks||[]).map(p=>mkPeak(p));   // re-issue ids from the global counter
   state.sel = state.peaks.length ? state.peaks[0].id : null;
@@ -1085,6 +1157,7 @@ function afterImport(d, name, info){
   const a=state.axes;
   a.xMin=Math.min.apply(null,d.x); a.xMax=Math.max.apply(null,d.x);
   a.xTick=niceStep(a.xMax-a.xMin,7); a.auto=true;
+  state.fitRef={xMin:a.xMin,xMax:a.xMax};   // pin the model window to the data
   syncUI(); computeStats(); renderAll();
   toast("Loaded "+d.x.length+" points"+(name?" from "+name:"")+
         (cleared?" — cleared "+cleared+" curve(s), Ctrl+Z to undo":""));
@@ -1115,7 +1188,8 @@ function sortData(d){
    a poor starting guess lets a component collapse to zero width or run out of
    the window and never come back. */
 function paramRefs(){
-  const a=state.axes, span=Math.abs(a.xMax-a.xMin)||1;
+  // width bounds come from the model window, so zooming cannot change them
+  const a=baseRef(), span=Math.abs(a.xMax-a.xMin)||1;
   let xlo=Math.min(a.xMin,a.xMax), xhi=Math.max(a.xMin,a.xMax), dx=span/1000;
   if(state.data&&state.data.x.length>1){
     const dxs=state.data.x;
@@ -1673,12 +1747,42 @@ function wirePlot(){
     if(!GEO) return;
     const r=svg.getBoundingClientRect(), px=e.clientX-r.left, py=e.clientY-r.top;
     $("#stCur").textContent="x = "+fmt(GEO.ix(px),6)+", y = "+fmt(GEO.iy(py),6);
+    if(drag&&drag.mode==="zoom"){
+      if(zoomRect){ const a0=Math.min(drag.x0,px), b0=Math.max(drag.x0,px);
+        zoomRect.setAttribute("x",a0); zoomRect.setAttribute("width",b0-a0); }
+      return;
+    }
     if(drag) doDrag(px,py);
   });
+  /* Wheel = zoom about the cursor; Shift+wheel = pan. passive:false so the
+     page itself does not scroll underneath. */
+  svg.addEventListener("wheel",e=>{
+    if(!GEO||!state.data&&!state.peaks.length) return;
+    e.preventDefault();
+    const a=state.axes;
+    const r=svg.getBoundingClientRect(), px=e.clientX-r.left;
+    if(e.shiftKey){
+      const step=(a.xMax-a.xMin)*0.12*(e.deltaY>0?1:-1)*(a.rev?-1:1);
+      setXView(a.xMin+step, a.xMax+step);
+    }else{
+      const f=e.deltaY>0?1.2:1/1.2;
+      let c=GEO.ix(px);
+      c=clamp(c, Math.min(a.xMin,a.xMax), Math.max(a.xMin,a.xMax));
+      zoomX(f,c);
+    }
+  },{passive:false});
   svg.addEventListener("mousedown",e=>{
     svg.focus();
     const r=svg.getBoundingClientRect(), px=e.clientX-r.left, py=e.clientY-r.top;
     const t=e.target;
+    // Shift+drag anywhere selects a range to zoom to. Checked first so it never
+    // fights the peak handles.
+    if(e.shiftKey && GEO && px>=GEO.M.l && px<=GEO.M.l+GEO.pW){
+      drag={mode:"zoom",px,py,x0:px};
+      zoomRect=E("rect",{x:px,y:GEO.pY0,width:0,height:GEO.pH,
+        fill:"#1f6fd0","fill-opacity":0.14,stroke:"#1f6fd0","stroke-dasharray":"4 3"});
+      svg.appendChild(zoomRect); e.preventDefault(); return;
+    }
     if(t.dataset&&t.dataset.h){ snapshot(); drag={mode:t.dataset.h,p:selPeak(),px,py}; e.preventDefault(); return; }
     if(t.dataset&&t.dataset.lab){ snapshot();
       const p=state.peaks.find(q=>q.id==t.dataset.lab);
@@ -1691,7 +1795,19 @@ function wirePlot(){
     if(best&&bd<28){ state.sel=(state.sel===best.id)?null:best.id; renderAll(); }
     else if(state.sel!==null){ state.sel=null; renderAll(); }   // click away = deselect
   });
-  window.addEventListener("mouseup",()=>{ if(drag){drag=null; computeStats(); renderAll();} });
+  window.addEventListener("mouseup",e=>{
+    if(!drag) return;
+    if(drag.mode==="zoom"){
+      const r=svg.getBoundingClientRect(), px=e.clientX-r.left;
+      const a0=Math.min(drag.x0,px), b0=Math.max(drag.x0,px);
+      if(zoomRect&&zoomRect.parentNode) zoomRect.parentNode.removeChild(zoomRect);
+      zoomRect=null; drag=null;
+      if(b0-a0>6&&GEO){ snapshot(); setXView(GEO.ix(a0),GEO.ix(b0)); }
+      else renderAll();
+      return;
+    }
+    drag=null; computeStats(); renderAll();
+  });
   svg.addEventListener("dblclick",e=>{
     if(!GEO) return;
     const r=svg.getBoundingClientRect();
@@ -1767,6 +1883,9 @@ function boot(){
   $("#bImport").onclick=()=>$("#fileData").click();
   $("#fileData").onchange=e=>{const f=e.target.files[0]; if(!f) return;
     openAnyFile(f); e.target.value=""; };
+  $("#bZoomIn").onclick =()=>{snapshot(); zoomX(1/1.4);};
+  $("#bZoomOut").onclick=()=>{snapshot(); zoomX(1.4);};
+  $("#bZoomFit").onclick=resetView;
   $("#bClearData").onclick=()=>{snapshot();state.data=null;state.fitInfo=null;
     $("#fitReport").textContent="No fit run yet.";renderAll();};
   $("#bFind").onclick=autoFind;
