@@ -129,6 +129,7 @@ input[type=range]{width:100%}
     <span class="sep"></span>
     <button class="tb" id="bSynth">Generate data</button>
     <button class="tb" id="bImport">Import…</button>
+    <button class="tb" id="bDespike" title="Replace single-point cosmic-ray spikes with the average of their neighbours">Remove spikes</button>
     <button class="tb" id="bClearData">Clear data</button>
     <span class="sep"></span>
     <button class="tb" id="bZoomIn" title="Zoom in — or scroll the plot">Zoom +</button>
@@ -1399,6 +1400,14 @@ function runFit(){
   const {x,y}=state.data, n=x.length, m=P.length, w=weights(y);
   const get=j=>P[j].o[P[j].k], set=(j,v)=>P[j].o[P[j].k]=clamp(v,P[j].lo,P[j].hi);
   let lam=1e-3, chi=sse(x,y,w), it=0, t0=performance.now(), conv="", prev=Infinity;
+  /* The old stop needed a relative change below 1e-12 in ONE step. An
+     ill-conditioned fit - a broad component competing with the baseline -
+     never gets there, so every real spectrum ran to the cap and reported
+     "stopped at iteration limit", which reads as a failure. Measured on a
+     532 nm carbon spectrum: iterations 50 -> 3000 moved reduced ChiSq by
+     0.18% and R2 by 0.0018 for sixty times the work. Judge a block of
+     iterations instead of a single one. */
+  const BLOCK=10, BTOL=1e-4; let blockChi=chi;
   const J=new Float64Array(n*m), r=new Float64Array(n);
   const maxIter=Math.max(5,state.fit.iter|0);
   for(;it<maxIter;it++){
@@ -1427,6 +1436,11 @@ function runFit(){
     }
     if(!ok){ conv="converged (no further improvement)"; break; }
     if(Math.abs(prev-chi)<=1e-12*Math.max(chi,1e-300)){ it++; conv="converged (χ² stationary)"; break; }
+    if((it+1)%BLOCK===0){
+      if(Math.abs(blockChi-chi)<=BTOL*Math.max(chi,1e-300)){
+        it++; conv="converged (no further progress)"; break; }
+      blockChi=chi;
+    }
     if(lam>1e12){ conv="stopped (damping limit)"; break; }
   }
   if(!conv) conv="stopped at iteration limit ("+maxIter+")";
@@ -1495,6 +1509,12 @@ function writeReport(){
     s += "\n⚠ undersampled: "+fi.under.join(", ")+
          "\n  fewer than 4 data points across the FWHM — width and\n"+
          "  height from these peaks are not trustworthy.\n";
+  const negs=state.peaks.filter(p=>p.show&&p.h<0);
+  if(negs.length)
+    s += "\n\u26a0 negative height: "+negs.map(p=>p.name).join(", ")+
+         "\n  A band cannot emit less than nothing. These are absorbing\n"+
+         "  error from their neighbours - usually too many components, or\n"+
+         "  a baseline doing a peak's job. Delete them and refit.\n";
   if(fi.insig&&fi.insig.length)
     s += "\n⚠ not significant: "+fi.insig.join(", ")+
          "\n  height is within 2σ of zero; these components may not\n"+
@@ -1883,6 +1903,19 @@ function boot(){
   $("#bImport").onclick=()=>$("#fileData").click();
   $("#fileData").onchange=e=>{const f=e.target.files[0]; if(!f) return;
     openAnyFile(f); e.target.value=""; };
+  $("#bDespike").onclick=()=>{
+    if(!state.data) return toast("No data loaded");
+    const hit=findSpikes(state.data);
+    if(!hit.length) return toast("No single-point spikes found");
+    snapshot();
+    const y=state.data.y.slice();
+    for(const i of hit) y[i]=(state.data.y[i-1]+state.data.y[i+1])/2;
+    const where=hit.slice(0,4).map(i=>fmt(state.data.x[i],6)).join(", ");
+    state.data={x:state.data.x,y:y};
+    state.data.sigma=estimateNoise(state.data);
+    computeStats(); renderAll();
+    toast("Removed "+hit.length+" spike(s) at "+where+(hit.length>4?" \u2026":"")+" \u2014 Ctrl+Z to undo");
+  };
   $("#bZoomIn").onclick =()=>{snapshot(); zoomX(1/1.4);};
   $("#bZoomOut").onclick=()=>{snapshot(); zoomX(1.4);};
   $("#bZoomFit").onclick=resetView;
